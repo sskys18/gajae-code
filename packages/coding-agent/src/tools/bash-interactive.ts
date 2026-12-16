@@ -13,6 +13,7 @@ import {
 } from "@gajae-code/tui";
 import { logger, sanitizeText } from "@gajae-code/utils";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
+import { scheduledBash } from "../cli/local-exec";
 import { Settings } from "../config/settings";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { Theme } from "../modes/theme/theme";
@@ -343,6 +344,19 @@ export async function runInteractiveBashPty(
 		onDismiss?: () => void;
 		onOutput?: (chunk: string) => void;
 	},
+): Promise<BashInteractiveResult> {
+	return scheduledBash(options.command, options.cwd, options.signal, options.timeoutMs, (left, scheduled) =>
+		runPty(
+			ui,
+			scheduled
+				? { ...options, timeoutMs: left ?? options.timeoutMs, env: { ...options.env, LOCAL_CHECK_ACTIVE: "1" } }
+				: options,
+		),
+	);
+}
+async function runPty(
+	ui: NonNullable<AgentToolContext["ui"]>,
+	options: Parameters<typeof runInteractiveBashPty>[1],
 ): Promise<BashInteractiveResult> {
 	const settings = options.settings ?? (await Settings.init());
 	const { shell: resolvedShell } = settings.getShellConfig();

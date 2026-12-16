@@ -4,6 +4,7 @@
  * CLI entry point — registers all commands explicitly and delegates to the
  * lightweight CLI runner from pi-utils.
  */
+import { runLocalExec } from "./cli/local-exec";
 import "@gajae-code/utils/postmortem";
 import { Args, type CliConfig, Command, type CommandEntry, run } from "@gajae-code/utils/cli";
 import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/dirs";
@@ -437,6 +438,10 @@ export async function runCli(argv: string[]): Promise<void> {
 			await completeManagedOwnerRecovery(admission.context);
 			return;
 		}
+	}
+	if (argv[0] === "exec") {
+		process.exitCode = await runLocalExec(argv.slice(1));
+		return;
 	}
 	if (isNotifyDaemonInternalFastPath(argv)) {
 		await runNotifyDaemonInternalFastPath(argv);

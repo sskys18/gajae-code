@@ -6,6 +6,7 @@
 import * as fs from "node:fs/promises";
 import type { MinimizerOptions, Shell as NativeShell } from "@gajae-code/natives";
 import { postmortem } from "@gajae-code/utils";
+import { scheduledBash } from "../cli/local-exec";
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
@@ -246,6 +247,21 @@ export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerO
 }
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	if (options?.oneShot || options?.env?.LOCAL_CHECK_ACTIVE) return executeShellCommand(command, options);
+	return scheduledBash(
+		command,
+		options?.cwd ?? process.cwd(),
+		options?.signal,
+		options?.timeout === undefined ? 300000 : options.timeout,
+		(left, scheduled) =>
+			executeShellCommand(
+				command,
+				scheduled ? { ...options, timeout: left, env: { ...options?.env, LOCAL_CHECK_ACTIVE: "1" } } : options,
+			),
+	);
+}
+
+async function executeShellCommand(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = options?.settings ?? (await Settings.init());
 	const { shell, env: shellEnv, prefix } = settings.getShellConfig();
 	const configuredPrefix = options?.ignoreShellPrefix ? undefined : prefix;
