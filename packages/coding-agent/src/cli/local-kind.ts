@@ -184,11 +184,13 @@ function directKind(words: string[]): LocalCommandKind | undefined {
 
 	if (executable === "bash" || executable === "sh") {
 		const script = args[0]?.replace(/^\.\//, "");
-		// Repository gates: every tier can reach the database suites, so they take the full lane.
+		// Repository gates. `fast` is typecheck, lint and DB-free units; every other tier
+		// can reach the database suites and takes the full lane.
 		if (script === "scripts/local-check.sh") {
+			if (args.length === 2 && args[1] === "fast") return "unit";
 			const supportedArgs =
 				args.length === 1 ||
-				(args.length === 2 && ["fast", "dev", "main"].includes(args[1])) ||
+				(args.length === 2 && ["dev", "main", "full"].includes(args[1])) ||
 				(args.length === 3 && args[1] === "pr" && /^\d+$/.test(args[2]));
 			return supportedArgs ? "full" : undefined;
 		}
