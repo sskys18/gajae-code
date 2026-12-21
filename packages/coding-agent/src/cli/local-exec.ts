@@ -4,25 +4,39 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { caseSteps, runCase } from "./local-cases";
 import { localCommandKind } from "./local-kind";
-import { pressureLimit } from "./local-pressure";
+import { cpuBudget } from "./local-pressure";
 
-const limits = { lint: 4, type: 2, unit: 2, build: 1, db: 1, visual: 1, full: 1 };
+// Lane capacity per kind. `db` is per repository (one Colima profile per repo), so
+// two repositories' database suites can overlap; `full` takes `build` and its repo's `db`.
+const limits = { lint: 4, type: 2, unit: 2, build: 1, e2e: 1, db: 1, visual: 1, full: 1 };
 export type Kind = keyof typeof limits;
+// Approximate cores each kind keeps busy. Light kinds (lint, type, unit, visual) are
+// admitted whenever their lane is free so a typecheck never waits behind a full gate;
+// heavy kinds share the CPU budget from local-pressure.
+const weights: Record<Kind, number> = { lint: 1, type: 1, unit: 2, visual: 1, build: 2, e2e: 3, db: 4, full: 6 };
+const heavy = new Set<Kind>(["build", "e2e", "db", "full"]);
 interface Active {
 	id: number;
 	pid: number;
 	kind: Kind;
 	state: string;
+	repo: string | null;
 }
 const usage = `gjc exec [--kind ${Object.keys(limits).join("|")}] -- command [args...]
-gjc exec status | history
+gjc exec status | history   (history: finished jobs of the current repository)
 gjc exec [--checkpoint | --resume] --cases bun|vitest <test-file> <full-name>...
 gjc exec [--checkpoint | --resume] --kind unit -- command [::: type command ...]
 Only explicitly opted-in deterministic development checks share results (15 minutes).
 Never checkpoint reviews, release gates, security checks or mutable external inputs.`;
 
-function resources(kind: Kind): Kind[] {
-	return kind === "full" ? ["build", "db"] : [kind];
+function resources(kind: Kind, repo: string | null): string[] {
+	const db = `db:${repo ?? ""}`;
+	if (kind === "full") return ["build", db];
+	return kind === "db" ? [db] : [kind];
+}
+
+function capacity(key: string): number {
+	return limits[(key.startsWith("db:") ? "db" : key) as Kind];
 }
 
 function alive(pid: number): boolean {
@@ -42,27 +56,80 @@ function ownerAlive(db: Database, row: { id: number; pid: number }): boolean {
 	return Boolean(child && alive(child.pid));
 }
 
-function claim(db: Database, id: number, kind: Kind, cap: number): boolean {
-	const needed = resources(kind);
-	const active = db.query<Active, []>("SELECT id,pid,kind,state FROM jobs WHERE finished IS NULL ORDER BY id").all();
-	let running = 0;
-	const occupied = new Map<Kind, number>();
-	for (const row of active) {
+export interface Slot {
+	id: number;
+	kind: Kind;
+	repo: string | null;
+	state: "running" | "waiting";
+}
+
+// Pure admission rule, exported for tests.
+// 1. Every lane the job needs must have capacity, and no older waiter may be queued on that lane.
+// 2. Light kinds then start. Under critical memory pressure (budget 0) nothing new starts
+//    while anything runs.
+// 3. Heavy kinds must fit the remaining CPU budget, except that the first heavy job always
+//    runs alone. An older heavy waiter that is blocked only by the budget holds back younger
+//    heavy jobs, so a full gate is not starved by a stream of smaller suites; one blocked by
+//    a busy lane does not, so another repository's suite can backfill.
+export function admit(id: number, kind: Kind, repo: string | null, others: Slot[], budget: number): boolean {
+	const needed = resources(kind, repo);
+	const occupied = new Map<string, number>();
+	let runningAny = false;
+	let heavyWeight = 0;
+	for (const row of others) {
+		if (row.state !== "running") continue;
+		runningAny = true;
+		if (heavy.has(row.kind)) heavyWeight += weights[row.kind];
+		for (const key of resources(row.kind, row.repo)) occupied.set(key, (occupied.get(key) ?? 0) + 1);
+	}
+	const laneFree = (keys: string[]) => keys.every(key => (occupied.get(key) ?? 0) < capacity(key));
+	if (!laneFree(needed)) return false;
+	for (const row of others) {
+		if (row.state !== "waiting" || row.id > id) continue;
+		const theirs = resources(row.kind, row.repo);
+		if (theirs.some(key => needed.includes(key))) return false;
+		if (heavy.has(kind) && heavy.has(row.kind) && laneFree(theirs)) return false;
+	}
+	if (budget <= 0) return !runningAny;
+	if (!heavy.has(kind)) return true;
+	return heavyWeight === 0 || heavyWeight + weights[kind] <= budget;
+}
+
+function claim(db: Database, id: number, kind: Kind, repo: string | null, budget: number): boolean {
+	const others: Slot[] = [];
+	for (const row of db
+		.query<Active, []>("SELECT id,pid,kind,state,repo FROM jobs WHERE finished IS NULL ORDER BY id")
+		.all()) {
 		if (!ownerAlive(db, row)) {
 			db.run("UPDATE jobs SET state='abandoned',finished=? WHERE id=?", [Date.now(), row.id]);
 			continue;
 		}
-		if (row.id === id) continue;
-		if (row.state === "running") running++;
-		for (const key of resources(row.kind)) {
-			if (row.state === "waiting") {
-				if (row.id < id && needed.includes(key)) return false;
-			} else occupied.set(key, (occupied.get(key) ?? 0) + 1);
-		}
+		if (row.id !== id && Object.hasOwn(limits, row.kind))
+			others.push({ id: row.id, kind: row.kind, repo: row.repo, state: row.state as Slot["state"] });
 	}
-	if (running >= cap || needed.some(key => (occupied.get(key) ?? 0) >= limits[key])) return false;
+	if (!admit(id, kind, repo, others, budget)) return false;
 	db.run("UPDATE jobs SET state='running',started=? WHERE id=?", [Date.now(), id]);
 	return true;
+}
+
+// Repository identity: the main worktree directory, shared by every linked worktree.
+function repoOf(cwd: string): string | null {
+	const result = Bun.spawnSync(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+		cwd,
+		stdout: "pipe",
+		stderr: "ignore",
+	});
+	if (result.exitCode !== 0) return null;
+	const common = new TextDecoder().decode(result.stdout).trim();
+	return common.endsWith("/.git") ? path.dirname(common) : common;
+}
+
+// Recorded for reports only; assignment values and URL credentials can be secrets.
+export function redactCommand(command: string): string {
+	return command
+		.replace(/\b([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|\S+)/g, "$1=…")
+		.replace(/:\/\/[^/@\s]+@/g, "://…@")
+		.slice(0, 400);
 }
 
 async function openQueue(): Promise<Database> {
@@ -74,6 +141,14 @@ async function openQueue(): Promise<Database> {
  CREATE INDEX IF NOT EXISTS active_jobs ON jobs(finished,id);
  CREATE TABLE IF NOT EXISTS job_children(job INTEGER PRIMARY KEY, pid INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoints(signature TEXT PRIMARY KEY, job INTEGER NOT NULL);`);
+	const columns = new Set(
+		db
+			.query<{ name: string }, []>("PRAGMA table_info(jobs)")
+			.all()
+			.map(row => row.name),
+	);
+	for (const column of ["repo", "cwd", "command", "pane"])
+		if (!columns.has(column)) db.exec(`ALTER TABLE jobs ADD COLUMN ${column} TEXT`);
 	return db;
 }
 
@@ -89,6 +164,7 @@ interface Checkpoint {
 
 async function schedule<T extends Result>(
 	cwd: string,
+	command: string,
 	kind: Kind,
 	signal: AbortSignal | undefined,
 	run: (pid: (pid: number) => void) => Promise<T>,
@@ -96,19 +172,27 @@ async function schedule<T extends Result>(
 ): Promise<T> {
 	const db = await openQueue();
 	const queued = Date.now();
+	const repo = repoOf(cwd);
 	try {
 		const id = Number(
-			db.run("INSERT INTO jobs(scope,pid,kind,state,queued) VALUES(?,?,?,'waiting',?)", [
-				Bun.hash(cwd).toString(16),
-				process.pid,
-				kind,
-				queued,
-			]).lastInsertRowid,
+			db.run(
+				"INSERT INTO jobs(scope,pid,kind,state,queued,repo,cwd,command,pane) VALUES(?,?,?,'waiting',?,?,?,?,?)",
+				[
+					Bun.hash(cwd).toString(16),
+					process.pid,
+					kind,
+					queued,
+					repo,
+					cwd,
+					redactCommand(command),
+					process.env.HERDR_PANE_ID?.trim() || null,
+				],
+			).lastInsertRowid,
 		);
 		let code = 1;
 		let state = "aborted";
 		try {
-			const acquire = db.transaction((cap: number) => {
+			const acquire = db.transaction((budget: number) => {
 				if (reuse) {
 					const prev = db
 						.query<{ state: string; finished: number; code: number; pid: number; id: number }, [string]>(
@@ -125,7 +209,7 @@ async function schedule<T extends Result>(
 					)
 						return prev.code;
 				}
-				if (!claim(db, id, kind, cap)) return "wait";
+				if (!claim(db, id, kind, repo, budget)) return "wait";
 				if (reuse)
 					db.run("INSERT OR REPLACE INTO checkpoints(signature,job) VALUES(?,?)", [
 						reuse.checkpoint.signature,
@@ -135,7 +219,7 @@ async function schedule<T extends Result>(
 			});
 			while (true) {
 				signal?.throwIfAborted();
-				const admission = acquire.immediate(pressureLimit());
+				const admission = acquire.immediate(cpuBudget());
 				if (admission === "wait") {
 					await Bun.sleep(160);
 					continue;
@@ -184,7 +268,7 @@ export async function scheduledBash<T extends Result>(
 		timeout === null
 			? signal
 			: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(Math.max(0, Math.ceil(timeout)))]);
-	return schedule(cwd, kind, cancel, () =>
+	return schedule(cwd, command, kind, cancel, () =>
 		run(timeout === null ? null : Math.max(1, Math.ceil(timeout - (performance.now() - start))), true),
 	);
 }
@@ -238,13 +322,13 @@ async function report(history: boolean) {
 					row.pid,
 				]);
 		}
-		const condition = history ? "scope=? AND finished IS NOT NULL" : "finished IS NULL";
+		const condition = history ? "repo=? AND finished IS NOT NULL" : "finished IS NULL";
 		const now = Date.now();
 		const rows = db
 			.query(
-				`SELECT id,kind,state,code,coalesce(started,finished,?)-queued AS wait_ms,coalesce(finished,?)-started AS run_ms FROM jobs WHERE ${condition} ORDER BY id DESC LIMIT 50`,
+				`SELECT id,kind,state,code,repo,cwd,pane,command,coalesce(started,finished,?)-queued AS wait_ms,coalesce(finished,?)-started AS run_ms FROM jobs WHERE ${condition} ORDER BY id DESC LIMIT 50`,
 			)
-			.all(now, now, ...(history ? [Bun.hash(process.cwd()).toString(16)] : []));
+			.all(now, now, ...(history ? [repoOf(process.cwd())] : []));
 		console.log(JSON.stringify(rows));
 		return 0;
 	} finally {
@@ -310,6 +394,7 @@ export async function runLocalExec(args: string[]): Promise<number> {
 			const signature = checkpoints && ["lint", "type", "unit"].includes(kind) ? await current() : undefined;
 			const result = await schedule(
 				process.cwd(),
+				argv.join(" "),
 				kind,
 				controller.signal,
 				async setPid => {

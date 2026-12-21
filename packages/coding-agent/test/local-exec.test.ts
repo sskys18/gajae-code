@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { admit, type Kind, redactCommand, type Slot } from "../src/cli/local-exec";
 import { localCommandKind } from "../src/cli/local-kind";
-import { computePressureLimit } from "../src/cli/local-pressure";
+import { computeBudget } from "../src/cli/local-pressure";
 
 test("classifies checks across shell segments without recursing into scheduled commands", () => {
 	for (const [command, expected] of [
@@ -12,6 +13,13 @@ test("classifies checks across shell segments without recursing into scheduled c
 		["pnpm exec vitest run", "unit"],
 		["go test ./...", "unit"],
 		["aside repl 'console.log(1)'", "visual"],
+		["pnpm e2e", "e2e"],
+		["pnpm test:e2e", "e2e"],
+		["pnpm exec playwright test --shard=1/2", "e2e"],
+		["npx playwright test", "e2e"],
+		["bash scripts/verify-local.sh", "full"],
+		["bash scripts/local-check.sh fast", "full"],
+		["bash scripts/other.sh", undefined],
 		["npm test && npm run build", "build"],
 		["cd app && pnpm test:integration | tee out", "db"],
 		["NODE_ENV=test pnpm --filter api test >out", "unit"],
@@ -21,8 +29,80 @@ test("classifies checks across shell segments without recursing into scheduled c
 		["gjc exec -- npm test", undefined],
 	] as const)
 		expect(localCommandKind(command)).toBe(expected);
-	expect(computePressureLimit(10, 1, 1, 1)).toBeGreaterThan(computePressureLimit(10, 8, 1, 1));
-	expect(computePressureLimit(10, 0, 1, 4)).toBe(1);
+});
+
+test("budget follows memory pressure, not load average", () => {
+	for (const [pressure, budget] of [
+		[1, 10],
+		[2, 5],
+		[4, 0],
+		[undefined, 0],
+	] as const)
+		expect(computeBudget(10, pressure)).toBe(budget);
+});
+
+test("admission: light lanes stay open, repos get their own DB lane, older heavy waiters are not starved", () => {
+	const run = (id: number, kind: Kind, repo: string | null = "/custody"): Slot => ({
+		id,
+		kind,
+		repo,
+		state: "running",
+	});
+	const wait = (id: number, kind: Kind, repo: string | null = "/custody"): Slot => ({
+		id,
+		kind,
+		repo,
+		state: "waiting",
+	});
+	const cases: [string, number, Kind, string | null, Slot[], number, boolean][] = [
+		["typecheck beside a full gate", 9, "type", "/xvaults", [run(1, "full")], 10, true],
+		[
+			"typecheck behind older full waiters",
+			9,
+			"type",
+			"/xvaults",
+			[run(1, "full"), wait(2, "full", "/xvaults")],
+			10,
+			true,
+		],
+		["second full gate shares the build lane", 9, "full", "/xvaults", [run(1, "full")], 10, false],
+		["other repo DB suite beside a full gate", 9, "db", "/xvaults", [run(1, "full")], 10, true],
+		["other repo DB suite past a warning budget", 9, "db", "/xvaults", [run(1, "full")], 5, false],
+		["other repo DB suite beside a DB suite", 9, "db", "/xvaults", [run(1, "db")], 10, true],
+		["same repo DB suite waits", 9, "db", "/custody", [run(1, "db")], 10, false],
+		["first heavy job runs alone even over budget", 9, "full", "/xvaults", [run(1, "unit")], 5, true],
+		["heavy job past the budget waits", 9, "db", "/xvaults", [run(1, "db"), run(2, "e2e", "/biz")], 10, false],
+		[
+			"younger heavy job yields to an older budget-blocked heavy waiter",
+			9,
+			"db",
+			"/xvaults",
+			[run(1, "full"), run(2, "db", "/biz"), wait(3, "e2e", "/a")],
+			12,
+			false,
+		],
+		[
+			"lane-blocked older waiter does not block backfill",
+			9,
+			"db",
+			"/xvaults",
+			[run(1, "full"), wait(2, "full", "/biz")],
+			10,
+			true,
+		],
+		["critical pressure holds new work while anything runs", 9, "lint", null, [run(1, "unit")], 0, false],
+		["critical pressure still admits one job when idle", 9, "lint", null, [], 0, true],
+		["lane capacity", 9, "type", null, [run(1, "type"), run(2, "type")], 10, false],
+	];
+	for (const [name, id, kind, repo, others, budget, expected] of cases)
+		expect([name, admit(id, kind, repo, others, budget)]).toEqual([name, expected]);
+});
+
+test("recorded commands drop assignment values and URL credentials", () => {
+	expect(redactCommand("DATABASE_URL=postgres://u:p@h/db TOKEN='x y' pnpm test:db")).toBe(
+		"DATABASE_URL=… TOKEN=… pnpm test:db",
+	);
+	expect(redactCommand("psql postgresql://admin:secret@127.0.0.1/x")).toBe("psql postgresql://…@127.0.0.1/x");
 });
 
 test("same development step runs once; failure stops the chain, and dirty inputs invalidate resume", async () => {

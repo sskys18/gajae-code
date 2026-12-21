@@ -2,17 +2,15 @@ import * as os from "node:os";
 
 const SPAWN_TIMEOUT_MS = 250;
 
-export function computePressureLimit(cpuCount: number, load: number, freeRatio: number, pressure: number): number {
+// Weighted CPU budget for scheduled checks. Load average is not an input: the
+// scheduled checks and the agents that start them raise it, so a load-based cap
+// collapses to one job exactly when work is queued. Memory pressure is the
+// signal that real headroom is gone.
+export function computeBudget(cpuCount: number, pressure: number | undefined): number {
 	const cpus = Number.isFinite(cpuCount) ? Math.max(1, Math.floor(cpuCount)) : 1;
-	const normalizedLoad = Number.isFinite(load) ? Math.max(0, load) : cpus;
-	const availableRatio = Number.isFinite(freeRatio) ? Math.min(1, Math.max(0, freeRatio)) : 0;
-	const pressureLevel = Number.isFinite(pressure) ? Math.max(0, pressure) : Number.POSITIVE_INFINITY;
-
-	const cpuLimit = Math.max(1, Math.floor(cpus - normalizedLoad));
-	const memoryLimit = Math.max(1, Math.floor(cpus * availableRatio));
-	const pressureLimit = pressureLevel >= 3 ? 1 : pressureLevel >= 2 ? Math.max(1, Math.floor(cpus / 2)) : cpus;
-
-	return Math.max(1, Math.min(cpuLimit, memoryLimit, pressureLimit));
+	if (pressure === undefined || !Number.isFinite(pressure) || pressure >= 4) return 0;
+	if (pressure >= 2) return Math.floor(cpus / 2);
+	return cpus;
 }
 
 function readCommand(command: string[]): string | undefined {
@@ -30,6 +28,7 @@ function readCommand(command: string[]): string | undefined {
 	}
 }
 
+// macOS kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical.
 function readMacPressureLevel(): number | undefined {
 	const output = readCommand(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]);
 	if (!output || !/^\d+$/.test(output)) return undefined;
@@ -37,41 +36,30 @@ function readMacPressureLevel(): number | undefined {
 	return Number.isSafeInteger(level) && level >= 1 ? level : undefined;
 }
 
-function readLinuxAvailableRatio(): number | undefined {
+// Linux has no pressure level; map MemAvailable onto the same scale.
+function readLinuxPressureLevel(): number | undefined {
 	const output = readCommand(["/bin/cat", "/proc/meminfo"]);
 	if (!output) return undefined;
-	const totalMatch = output.match(/^MemTotal:\s+(\d+)\s+kB\s*$/m);
-	const availableMatch = output.match(/^MemAvailable:\s+(\d+)\s+kB\s*$/m);
-	if (!totalMatch || !availableMatch) return undefined;
-
-	const totalKb = Number(totalMatch[1]);
-	const availableKb = Number(availableMatch[1]);
-	if (!Number.isFinite(totalKb) || totalKb <= 0 || !Number.isFinite(availableKb) || availableKb < 0) return undefined;
-	return Math.min(1, availableKb / totalKb);
+	const total = Number(output.match(/^MemTotal:\s+(\d+)\s+kB\s*$/m)?.[1]);
+	const available = Number(output.match(/^MemAvailable:\s+(\d+)\s+kB\s*$/m)?.[1]);
+	if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(available) || available < 0) return undefined;
+	const ratio = available / total;
+	return ratio < 0.1 ? 4 : ratio < 0.25 ? 2 : 1;
 }
 
 let sampledAt = -Infinity;
-let cap = 1;
-export function pressureLimit(): number {
+let budget = 0;
+export function cpuBudget(): number {
 	const now = performance.now();
 	if (now - sampledAt >= 1000) {
-		cap = measurePressure();
+		const level =
+			process.platform === "darwin"
+				? readMacPressureLevel()
+				: process.platform === "linux"
+					? readLinuxPressureLevel()
+					: undefined;
+		budget = computeBudget(os.availableParallelism(), level);
 		sampledAt = now;
 	}
-	return cap;
-}
-function measurePressure(): number {
-	const cpuCount = Math.max(1, os.availableParallelism());
-	const load = os.loadavg()[0] ?? cpuCount;
-
-	if (process.platform === "darwin") {
-		const pressure = readMacPressureLevel();
-		return pressure === undefined ? 1 : computePressureLimit(cpuCount, load, 1, pressure);
-	}
-	if (process.platform === "linux") {
-		const freeRatio = readLinuxAvailableRatio();
-		return freeRatio === undefined ? 1 : computePressureLimit(cpuCount, load, freeRatio, 0);
-	}
-
-	return 1;
+	return budget;
 }

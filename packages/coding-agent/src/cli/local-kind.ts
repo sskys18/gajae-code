@@ -1,4 +1,4 @@
-type LocalCommandKind = "lint" | "type" | "unit" | "build" | "db" | "visual" | "full";
+export type LocalCommandKind = "lint" | "type" | "unit" | "build" | "e2e" | "db" | "visual" | "full";
 
 type ShellToken =
 	| { kind: "word"; value: string }
@@ -168,6 +168,7 @@ function scriptKind(script: string): LocalCommandKind | undefined {
 	) {
 		return "full";
 	}
+	if (parts.some(part => ["e2e", "playwright"].includes(part))) return "e2e";
 	if (name === "lint" || name.startsWith("lint:") || /:lint(?::|$)/.test(name)) return "lint";
 	if (/^(?:type|types|typecheck|type-check|check:types?)(?::|[-_]|$)/.test(name)) return "type";
 	if (name === "build" || name.startsWith("build:") || /:build(?::|$)/.test(name)) return "build";
@@ -182,13 +183,19 @@ function directKind(words: string[]): LocalCommandKind | undefined {
 	const args = words.slice(1);
 
 	if (executable === "bash" || executable === "sh") {
-		const script = ["scripts/local-check.sh", "./scripts/local-check.sh"].includes(args[0]);
-		const supportedArgs =
-			args.length === 1 ||
-			(args.length === 2 && ["fast", "dev", "main"].includes(args[1])) ||
-			(args.length === 3 && args[1] === "pr" && /^\d+$/.test(args[2]));
-		return script && supportedArgs ? "full" : undefined;
+		const script = args[0]?.replace(/^\.\//, "");
+		// Repository gates: every tier can reach the database suites, so they take the full lane.
+		if (script === "scripts/local-check.sh") {
+			const supportedArgs =
+				args.length === 1 ||
+				(args.length === 2 && ["fast", "dev", "main"].includes(args[1])) ||
+				(args.length === 3 && args[1] === "pr" && /^\d+$/.test(args[2]));
+			return supportedArgs ? "full" : undefined;
+		}
+		if (script === "scripts/verify-local.sh" && args.length === 1) return "full";
+		return undefined;
 	}
+	if (executable === "playwright" && args[0] === "test") return "e2e";
 	if (["tsc", "vue-tsc", "pyright", "mypy"].includes(executable)) return "type";
 	if (["eslint", "biome", "prettier", "golangci-lint"].includes(executable)) {
 		if (executable === "prettier" && !args.some(argument => argument === "--check")) return undefined;
@@ -383,17 +390,16 @@ function compoundKind(tokens: ShellToken[]): LocalCommandKind | undefined {
 		lint: 1,
 		type: 2,
 		unit: 3,
+		visual: 3,
 		build: 4,
+		e2e: 4,
 		db: 4,
-		visual: 4,
 		full: 5,
 	};
 	return kinds.reduce((highest, kind) => (priority[kind] > priority[highest] ? kind : highest));
 }
 
-export function localCommandKind(
-	command: string,
-): "lint" | "type" | "unit" | "build" | "db" | "visual" | "full" | undefined {
+export function localCommandKind(command: string): LocalCommandKind | undefined {
 	if (/local-exec\.ts/i.test(command) || /\bgjc\s+exec\b/i.test(command)) return undefined;
 	const tokens = shellTokens(command);
 	if (!tokens) return undefined;
