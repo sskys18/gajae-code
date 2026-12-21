@@ -8,12 +8,12 @@ import { cpuBudget } from "./local-pressure";
 
 // Lane capacity per kind. `db` is per repository (one Colima profile per repo), so
 // two repositories' database suites can overlap; `full` takes `build` and its repo's `db`.
-const limits = { lint: 4, type: 2, unit: 2, build: 1, e2e: 1, db: 1, visual: 1, full: 1 };
+const limits = { lint: 4, type: 2, unit: 2, build: 2, e2e: 1, db: 1, visual: 1, full: 1 };
 export type Kind = keyof typeof limits;
 // Approximate cores each kind keeps busy. Light kinds (lint, type, unit, visual) are
 // admitted whenever their lane is free so a typecheck never waits behind a full gate;
 // heavy kinds share the CPU budget from local-pressure.
-const weights: Record<Kind, number> = { lint: 1, type: 1, unit: 2, visual: 1, build: 2, e2e: 3, db: 4, full: 6 };
+const weights: Record<Kind, number> = { lint: 1, type: 1, unit: 2, visual: 1, build: 2, e2e: 3, db: 4, full: 5 };
 const heavy = new Set<Kind>(["build", "e2e", "db", "full"]);
 interface Active {
 	id: number;
@@ -29,14 +29,17 @@ gjc exec [--checkpoint | --resume] --kind unit -- command [::: type command ...]
 Only explicitly opted-in deterministic development checks share results (15 minutes).
 Never checkpoint reviews, release gates, security checks or mutable external inputs.`;
 
+// Repository-scoped lanes: a repo's full gate excludes that repo's other full and DB work
+// (same Colima profile, same build outputs). Different repositories only compete for the
+// CPU budget, which shrinks under memory pressure.
 function resources(kind: Kind, repo: string | null): string[] {
-	const db = `db:${repo ?? ""}`;
-	if (kind === "full") return ["build", db];
-	return kind === "db" ? [db] : [kind];
+	const scope = repo ?? "";
+	if (kind === "full") return [`full:${scope}`, `db:${scope}`];
+	return kind === "db" ? [`db:${scope}`] : [kind];
 }
 
 function capacity(key: string): number {
-	return limits[(key.startsWith("db:") ? "db" : key) as Kind];
+	return limits[key.slice(0, key.includes(":") ? key.indexOf(":") : undefined) as Kind];
 }
 
 function alive(pid: number): boolean {
@@ -137,18 +140,22 @@ async function openQueue(): Promise<Database> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 	const db = new Database(path.join(dir, "queue.sqlite"), { create: true });
 	db.exec(`PRAGMA busy_timeout=5000;
- CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,scope TEXT,pid INTEGER,kind TEXT,state TEXT,queued INTEGER,started INTEGER,finished INTEGER,code INTEGER);
+ CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY,scope TEXT,pid INTEGER,kind TEXT,state TEXT,queued INTEGER,started INTEGER,finished INTEGER,code INTEGER,repo TEXT,cwd TEXT,command TEXT,pane TEXT);
  CREATE INDEX IF NOT EXISTS active_jobs ON jobs(finished,id);
  CREATE TABLE IF NOT EXISTS job_children(job INTEGER PRIMARY KEY, pid INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS checkpoints(signature TEXT PRIMARY KEY, job INTEGER NOT NULL);`);
-	const columns = new Set(
-		db
-			.query<{ name: string }, []>("PRAGMA table_info(jobs)")
-			.all()
-			.map(row => row.name),
-	);
-	for (const column of ["repo", "cwd", "command", "pane"])
-		if (!columns.has(column)) db.exec(`ALTER TABLE jobs ADD COLUMN ${column} TEXT`);
+	// Queues created before origin was recorded gain the columns once. Holding the write lock
+	// makes a concurrent opener re-read the schema instead of adding the same column twice.
+	db.transaction(() => {
+		const columns = new Set(
+			db
+				.query<{ name: string }, []>("PRAGMA table_info(jobs)")
+				.all()
+				.map(row => row.name),
+		);
+		for (const column of ["repo", "cwd", "command", "pane"])
+			if (!columns.has(column)) db.exec(`ALTER TABLE jobs ADD COLUMN ${column} TEXT`);
+	}).immediate();
 	return db;
 }
 
