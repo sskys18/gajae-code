@@ -1,3 +1,4 @@
+import { dlopen } from "bun:ffi";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -113,6 +114,26 @@ function claim(db: Database, id: number, kind: Kind, repo: string | null, budget
 	if (!admit(id, kind, repo, others, budget)) return false;
 	db.run("UPDATE jobs SET state='running',started=? WHERE id=?", [Date.now(), id]);
 	return true;
+}
+
+// Bun leaves the stdout/stderr it touched in O_NONBLOCK, and an inherited descriptor shares that
+// flag with the child. Python tools such as ansible refuse to run on non-blocking stdio, so the
+// flag is cleared before a check inherits the descriptors.
+const F_GETFL = 3;
+const F_SETFL = 4;
+const libc =
+	process.platform === "darwin" || process.platform === "linux"
+		? dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", {
+				fcntl: { args: ["i32", "i32", "i32"], returns: "i32" },
+			})
+		: undefined;
+export function blockingStdio(): void {
+	if (!libc) return;
+	for (const fd of [1, 2]) {
+		const flags = libc.symbols.fcntl(fd, F_GETFL, 0);
+		if (flags >= 0 && flags & fs.constants.O_NONBLOCK)
+			libc.symbols.fcntl(fd, F_SETFL, flags & ~fs.constants.O_NONBLOCK);
+	}
 }
 
 // Repository identity: the main worktree directory, shared by every linked worktree.
@@ -406,6 +427,7 @@ export async function runLocalExec(args: string[]): Promise<number> {
 				controller.signal,
 				async setPid => {
 					const spawn = async (command: string[]) => {
+						blockingStdio();
 						child = Bun.spawn(command, {
 							stdin: "inherit",
 							stdout: "inherit",

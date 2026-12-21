@@ -102,6 +102,24 @@ test("admission: light lanes stay open, repos get their own DB lane, older heavy
 		expect([name, admit(id, kind, repo, others, budget)]).toEqual([name, expected]);
 });
 
+test.skipIf(process.platform === "win32")(
+	"checks inherit blocking stdio even after Bun made it non-blocking",
+	async () => {
+		// ansible-lint aborted under `gjc exec` with "Non-blocking file handles detected".
+		const probe = "import os,sys; sys.stdout.write(str([os.get_blocking(1), os.get_blocking(2)]))";
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`process.stdout.write(""); const { blockingStdio } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../src/cli/local-exec.ts"))}); blockingStdio(); const c = Bun.spawn(["python3", "-c", ${JSON.stringify(probe)}], { stdin: "ignore", stdout: "inherit", stderr: "inherit" }); await c.exited;`,
+			],
+			{ stdout: "pipe", stderr: "pipe", env: { ...process.env, LOCAL_CHECK_ACTIVE: undefined } },
+		);
+		const [code, stdout] = await Promise.all([child.exited, child.stdout.text()]);
+		expect([code, stdout]).toEqual([0, "[True, True]"]);
+	},
+);
+
 test("recorded commands drop assignment values and URL credentials", () => {
 	expect(redactCommand("DATABASE_URL=postgres://u:p@h/db TOKEN='x y' pnpm test:db")).toBe(
 		"DATABASE_URL=… TOKEN=… pnpm test:db",
